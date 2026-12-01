@@ -1099,6 +1099,11 @@
             <div style="font-size:13px;font-weight:600">🎬 Starting frame</div>
             <div style="color:#666;font-size:11px;margin-top:2px">One photo. The clip literally begins on it and takes its shape.</div>
           </div>
+          <div id="dm-mode-last" onclick="dmSetRefMode('first_last')"
+               style="cursor:pointer;flex:1;min-width:230px;padding:9px 12px;border-radius:9px;border:2px solid #2a2a2a;background:#141414">
+            <div style="font-size:13px;font-weight:600">🎬→🏁 Start + end frame</div>
+            <div style="color:#666;font-size:11px;margin-top:2px">Two photos. The clip begins on the 1st and ends exactly on the 2nd.</div>
+          </div>
           <div id="dm-mode-ref" onclick="dmSetRefMode('reference')"
                style="cursor:pointer;flex:1;min-width:230px;padding:9px 12px;border-radius:9px;border:2px solid #2a2a2a;background:#141414">
             <div style="font-size:13px;font-weight:600">🖼️ References <span style="color:#666;font-weight:400">@Image1… @Video1…</span></div>
@@ -6198,7 +6203,7 @@ function dmPickAspect(key) {
   // With a first frame set, the API takes the output shape from that frame and
   // rejects the ratio parameter outright, so re-cropping is the only way this
   // choice takes effect. References are never cropped, so they are left alone.
-  if (dmRefMode === 'first_frame') dmRefs.forEach(dmPrepareRef);
+  if (dmIsFrameMode()) dmRefs.forEach(dmPrepareRef);
   else dmDrawRefStatus();
 }
 
@@ -6284,8 +6289,16 @@ async function dmInit() {
 //                 every reference is read regardless — it says what the photo
 //                 is FOR, which is what the tally below is about.
 
+// first_last — two photos, start and end. BytePlus only takes a last_frame
+//              together with a first_frame; both are cropped to the same ratio.
+function dmIsFrameMode() { return dmRefMode === 'first_frame' || dmRefMode === 'first_last'; }
+
 function dmFirstFrameUrl() {
-  return (dmRefMode === 'first_frame' && dmRefs.length && dmRefs[0].url) ? dmRefs[0].url : null;
+  return (dmIsFrameMode() && dmRefs.length && dmRefs[0].url) ? dmRefs[0].url : null;
+}
+
+function dmLastFrameUrl() {
+  return (dmRefMode === 'first_last' && dmRefs.length > 1 && dmRefs[1].url) ? dmRefs[1].url : null;
 }
 
 function dmReferenceUrls() {
@@ -6350,6 +6363,16 @@ function dmRemoveVideo(i) {
 function dmSetRefMode(mode, quiet) {
   if (mode === dmRefMode) return;
   // Going back to a single starting frame cannot carry a pile of photos with it.
+  if (mode === 'first_last' && dmRefVideos.length) {
+    if (!confirm('Start + end frames cannot be combined with reference videos. Remove the '
+                 + dmRefVideos.length + ' video' + (dmRefVideos.length === 1 ? '' : 's') + '?')) return;
+    dmRefVideos = [];
+  }
+  if (mode === 'first_last' && dmRefs.length > 2) {
+    if (!confirm('Start + end is two photos. Keep the first two and drop the other '
+                 + (dmRefs.length - 2) + '?')) return;
+    dmRefs = dmRefs.slice(0, 2);
+  }
   if (mode === 'first_frame' && dmRefVideos.length) {
     if (!confirm('A starting frame cannot be combined with reference videos. Remove the '
                  + dmRefVideos.length + ' video' + (dmRefVideos.length === 1 ? '' : 's') + '?')) return;
@@ -6372,7 +6395,7 @@ function dmSetRefMode(mode, quiet) {
 }
 
 function dmDrawRefMode() {
-  [['dm-mode-first', 'first_frame'], ['dm-mode-ref', 'reference']].forEach(([id, key]) => {
+  [['dm-mode-first', 'first_frame'], ['dm-mode-last', 'first_last'], ['dm-mode-ref', 'reference']].forEach(([id, key]) => {
     const el = document.getElementById(id);
     const on = dmRefMode === key;
     el.style.borderColor = on ? '#6366f1' : '#2a2a2a';
@@ -6380,11 +6403,16 @@ function dmDrawRefMode() {
     el.querySelector('div').style.color = on ? '#fff' : '#999';
   });
   document.getElementById('dm-add-btn').textContent =
-    dmRefMode === 'reference' ? '📷 Add photos' : '📷 Upload photo';
-  document.getElementById('dm-file').multiple = (dmRefMode === 'reference');
+    dmRefMode === 'reference' ? '📷 Add photos'
+    : dmRefMode === 'first_last' ? '📷 Add start / end photo' : '📷 Upload photo';
+  document.getElementById('dm-file').multiple = (dmRefMode !== 'first_frame');
 }
 
 function dmAddRef(source) {
+  if (dmRefMode === 'first_last' && dmRefs.length >= 2) {
+    alert('Start + end already has both photos. Remove one (✕) to replace it.');
+    return;
+  }
   // A second photo only makes sense as a reference, so switch rather than refuse.
   if (dmRefMode === 'first_frame' && dmRefs.length >= 1) {
     dmRefMode = 'reference';
@@ -6454,7 +6482,8 @@ async function dmPrepareRef(entry) {
 function dmDrawRefs() {
   const wrap = document.getElementById('dm-ref-thumbs');
   wrap.innerHTML = dmRefs.map((r, i) => {
-    const tag = dmRefMode === 'reference' ? '@Image' + (i + 1) : 'First frame';
+    const tag = dmRefMode === 'reference' ? '@Image' + (i + 1)
+      : dmRefMode === 'first_last' ? (i === 0 ? '🎬 Start frame' : '🏁 End frame') : 'First frame';
     const inner = r.error
       ? `<div style="height:64px;width:64px;border-radius:7px;background:#2a1414;border:1px solid #7f1d1d;display:flex;align-items:center;justify-content:center;color:#f87171;font-size:18px" title="${r.error.replace(/"/g, '&quot;')}">!</div>`
       : r.url
@@ -6507,6 +6536,12 @@ function dmDrawRefStatus() {
   } else if (bad) {
     s.textContent = '❌ ' + ((dmRefs.find(r => r.error) || dmRefVideos.find(v => v.error)) || {}).error;
     s.style.color = '#f87171';
+  } else if (dmRefMode === 'first_last' && dmRefs.length < 2) {
+    s.textContent = '🎬 Start frame ready — now add the 🏁 end frame (2nd photo)';
+    s.style.color = '#fbbf24';
+  } else if (dmRefMode === 'first_last') {
+    s.textContent = 'Start + end frames ready — both cropped to ' + dmAspect + '; the clip begins on the 1st and ends on the 2nd';
+    s.style.color = '#4ade80';
   } else if (dmRefMode === 'first_frame') {
     s.textContent = 'Starting frame ready — cropped to ' + dmAspect + ', and the clip takes that shape';
     s.style.color = '#4ade80';
@@ -6670,7 +6705,7 @@ async function dmAddPortraitPhotos(input) {
 function dmUsePortrait(id) {
   const p = dmPortraits.find(x => x.id === id);
   const st = document.getElementById('dm-portrait-status');
-  if (p && dmRefMode === 'first_frame' && !dmRefs.length && p.aspect !== dmAspect) {
+  if (p && dmIsFrameMode() && !dmRefs.length && p.aspect !== dmAspect) {
     // Not cropped (that would break the trust), so the clip takes the photo's shape.
     st.style.color = '#fbbf24';
     st.textContent = '⚠️ As a starting frame the clip will be ' + p.aspect
@@ -6890,6 +6925,7 @@ async function dmRefinePrompt() {
         seconds: dmSeconds,
         aspect: dmAspect,
         has_image: !!dmFirstFrameUrl(),
+        end_frame: !!dmLastFrameUrl(),
         references: dmReferenceUrls().length,
         reference_images: dmReferenceUrls(),
         videos: dmReferenceVideos().length,
@@ -6959,6 +6995,7 @@ async function dmWritePrompt() {
         seconds: dmSeconds,
         aspect: dmAspect,
         has_image: !!dmFirstFrameUrl(),
+        end_frame: !!dmLastFrameUrl(),
         references: dmReferenceUrls().length,
         reference_images: dmReferenceUrls(),
         videos: dmReferenceVideos().length
@@ -7247,6 +7284,9 @@ async function dmGenerate() {
   if (dmRefMode === 'reference' && dmRefVideos.some(v => !v.filename && !v.error)) {
     alert('A reference video is still converting — wait a moment.'); return;
   }
+  if (dmRefMode === 'first_last' && !(dmFirstFrameUrl() && dmLastFrameUrl())) {
+    alert('Start + end frame needs both photos (ready, no ❌) — add the end frame or switch to 🎬 Starting frame.'); return;
+  }
 
   const btn = document.getElementById('dm-generate-btn');
   // Locked only while the request is in flight, so a double click cannot send it twice.
@@ -7267,6 +7307,7 @@ async function dmGenerate() {
         audio: document.getElementById('dm-audio').checked,
         container: dmFormat,
         image_url: dmFirstFrameUrl(),
+        last_image_url: dmLastFrameUrl(),
         reference_images: dmReferenceUrls(),
         reference_videos: dmReferenceVideos(),
         origin: location.origin

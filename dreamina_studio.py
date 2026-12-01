@@ -773,23 +773,38 @@ def _spec_for_writer(model=DEFAULT_MODEL):
 
 def write_prompt_stream(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
                         has_image=False, photos=None, angle="", references=0,
-                        references_shown=0, videos=0):
+                        references_shown=0, videos=0, end_frame=False):
     return clip_studio.write_prompt_stream(
         idea, model=model, seconds=seconds, aspect=aspect, has_image=has_image,
         photos=photos, angle=angle, spec=_spec_for_writer(model),
         extra=PROMPT_CONVENTIONS + _reference_rules(references, references_shown)
-        + _video_rules(videos))
+        + _video_rules(videos) + _end_frame_rules(end_frame))
 
 
 def refine_prompt_stream(current, instructions, model=DEFAULT_MODEL, seconds=8,
                          aspect="16:9", has_image=False, photos=None, angle="",
-                         references=0, references_shown=0, videos=0):
+                         references=0, references_shown=0, videos=0, end_frame=False):
     return clip_studio.refine_prompt_stream(
         current, instructions, model=model, seconds=seconds, aspect=aspect,
         has_image=has_image, photos=photos, angle=angle,
         spec=_spec_for_writer(model),
         extra=PROMPT_CONVENTIONS + _reference_rules(references, references_shown)
-        + _video_rules(videos))
+        + _video_rules(videos) + _end_frame_rules(end_frame))
+
+
+def _end_frame_rules(end_frame):
+    """Writer rules when the clip is pinned at both ends (first + last frame)."""
+    if not end_frame:
+        return ""
+    return "\n".join([
+        "",
+        "THE CLIP IS PINNED AT BOTH ENDS: it starts on the user's start-frame photo and must END "
+        "exactly on their end-frame photo.",
+        "- Write the action as the journey from the first picture to the last one: what moves, "
+        "in what order, so that the final moment lands on the end frame.",
+        "- Do not add a cut, a new location or anything in the last second that the end frame "
+        "would have to undo. Do not use @Image numbers — these are frames, not references.",
+    ])
 
 
 # Finding a marketing angle is about the product, not the video model.
@@ -799,8 +814,14 @@ generate_angles_stream = clip_studio.generate_angles_stream
 # ── Generation ─────────────────────────────────────────────────────────────
 
 def build_payload(spec, prompt, seconds, resolution, aspect, audio, container,
-                  image_url=None, reference_images=None, reference_videos=None):
+                  image_url=None, reference_images=None, reference_videos=None,
+                  last_image_url=None):
     """The ARK request body. Kept apart so it can be tested unpaid.
+
+    `last_image_url` (role `last_frame`) pins the END of the clip. BytePlus only
+    takes it together with a first frame (tutorial 2607688: "first-last-frame
+    generation must also contain an image whose role is last_frame"), same
+    rules: ratio adaptive, duration [4, 30], no references mixed in.
 
     There are two mutually exclusive ways to give this model a photo, and mixing
     them is rejected by the API, not merely ignored:
@@ -833,6 +854,13 @@ def build_payload(spec, prompt, seconds, resolution, aspect, audio, container,
         raise DreaminaError(
             "A starting frame and references cannot be combined — Seedance "
             "treats them as different kinds of task. Pick one.")
+    if last_image_url and not image_url:
+        raise DreaminaError(
+            "An end frame needs a start frame too — Seedance only does first + last "
+            "frame together. Add the start photo first.")
+    if last_image_url and (refs or videos):
+        raise DreaminaError(
+            "Start + end frames cannot be combined with references. Pick one.")
     if len(videos) > max_videos(spec):
         raise DreaminaError("%s takes at most %d reference videos; %d were sent."
                             % (spec["label"], max_videos(spec), len(videos)))
@@ -847,6 +875,12 @@ def build_payload(spec, prompt, seconds, resolution, aspect, audio, container,
             "type": "image_url",
             "image_url": {"url": image_url},
             "role": "first_frame",
+        })
+    if last_image_url:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": last_image_url},
+            "role": "last_frame",
         })
     for url in refs:
         content.append({
@@ -1089,7 +1123,8 @@ def edit_stream(video_url, instructions, reference_images=None,
 
 def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9",
                     audio=True, container="mp4", image_url=None,
-                    reference_images=None, model=DEFAULT_MODEL, reference_videos=None):
+                    reference_images=None, model=DEFAULT_MODEL, reference_videos=None,
+                    last_image_url=None):
     """Make one clip on BytePlus. Yields {"type": "status"|"done"} events.
 
     `reference_videos` is [{"url", "seconds"}] — public URLs ARK can download."""
@@ -1154,8 +1189,11 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9",
 
         payload = build_payload(spec, prompt, seconds, resolution, aspect, audio,
                                 container, image_url, reference_images,
-                                [v["url"] for v in reference_videos])
+                                [v["url"] for v in reference_videos],
+                                last_image_url=last_image_url)
         yield {"type": "status", "text": (
+            "🎬→🏁 Start + end frame — the clip begins on the first photo and ends on the second…"
+            if image_url and last_image_url else
             "🖼️ Animating your reference image — the clip takes its shape from that frame…"
             if image_url else
             "🖼️ Generating with %d reference image%s — @Image1%s…"

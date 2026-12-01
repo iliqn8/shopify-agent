@@ -1795,6 +1795,7 @@ def dreamina_write_prompt():
         references=int(d.get("references") or len(refs)),
         references_shown=shown,
         videos=int(d.get("videos") or 0),
+        end_frame=bool(d.get("end_frame")),
     ))
     return jsonify({"job_id": job_id})
 
@@ -1846,6 +1847,7 @@ def dreamina_refine_prompt():
         references=int(d.get("references") or len(refs)),
         references_shown=shown,
         videos=int(d.get("videos") or 0),
+        end_frame=bool(d.get("end_frame")),
     ))
     return jsonify({"job_id": job_id})
 
@@ -1869,6 +1871,7 @@ def dreamina_generate_start():
         "audio": bool(d.get("audio", True)),
         "container": d.get("container") or "mp4",
         "image_url": d.get("image_url") or None,
+        "last_image_url": d.get("last_image_url") or None,
         "reference_images": d.get("reference_images") or [],
     }
 
