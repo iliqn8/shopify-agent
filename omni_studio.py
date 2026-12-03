@@ -43,6 +43,7 @@ ENDPOINTS = {
 
 MIN_SECONDS = 3
 MAX_SECONDS = 15
+END_FRAME_MAX_SECONDS = 10     # image-to-video with end_image_url
 MAX_REFERENCE_IMAGES = 10
 MAX_REFERENCE_VIDEOS = 3
 MAX_REFERENCE_VIDEO_SECONDS = 15      # each, not in total
@@ -160,6 +161,7 @@ def options():
             "max_each_seconds": MAX_REFERENCE_VIDEO_SECONDS,
         },
         "edit_max_seconds": EDIT_MAX_SECONDS,
+        "end_frame_max_seconds": END_FRAME_MAX_SECONDS,
     }
 
 
@@ -211,28 +213,29 @@ def _spec_for_writer(model=DEFAULT_MODEL):
             "audio": spec["audio"], "aspects": ASPECTS}
 
 
-def _extra(has_image, references, references_shown, videos):
+def _extra(has_image, references, references_shown, videos, end_frame=False):
     return (PROMPT_CONVENTIONS + (FIRST_FRAME_RULES if has_image else "")
             + _omni(dreamina_studio._reference_rules(references, references_shown))
-            + _omni(dreamina_studio._video_rules(videos)))
+            + _omni(dreamina_studio._video_rules(videos))
+            + dreamina_studio._end_frame_rules(end_frame))
 
 
 def write_prompt_stream(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
                         has_image=False, photos=None, angle="", references=0,
-                        references_shown=0, videos=0):
+                        references_shown=0, videos=0, end_frame=False):
     return clip_studio.write_prompt_stream(
         idea, model=model, seconds=seconds, aspect=aspect, has_image=has_image,
         photos=photos, angle=angle, spec=_spec_for_writer(model),
-        extra=_extra(has_image, references, references_shown, videos))
+        extra=_extra(has_image, references, references_shown, videos, end_frame))
 
 
 def refine_prompt_stream(current, instructions, model=DEFAULT_MODEL, seconds=8,
                          aspect="16:9", has_image=False, photos=None, angle="",
-                         references=0, references_shown=0, videos=0):
+                         references=0, references_shown=0, videos=0, end_frame=False):
     return clip_studio.refine_prompt_stream(
         current, instructions, model=model, seconds=seconds, aspect=aspect,
         has_image=has_image, photos=photos, angle=angle, spec=_spec_for_writer(model),
-        extra=_extra(has_image, references, references_shown, videos))
+        extra=_extra(has_image, references, references_shown, videos, end_frame))
 
 
 # ── Files to fal ───────────────────────────────────────────────────────────
@@ -288,12 +291,20 @@ def with_no_text(prompt, no_text):
 
 
 def build_payload(prompt, seconds, resolution, aspect, image_url=None,
-                  reference_images=None, reference_videos=None, no_text=False):
-    """(endpoint, body). Kept apart so it can be tested unpaid."""
+                  reference_images=None, reference_videos=None, no_text=False,
+                  last_image_url=None):
+    """(endpoint, body). Kept apart so it can be tested unpaid.
+    `last_image_url` pins the END of the clip (image-to-video `end_image_url`,
+    only with a starting frame, at most END_FRAME_MAX_SECONDS)."""
     refs = [u for u in (reference_images or []) if u]
     videos = [u for u in (reference_videos or []) if u]
     if image_url and (refs or videos):
         raise OmniError("A starting frame and references cannot be combined — pick one.")
+    if last_image_url and not image_url:
+        raise OmniError("An end frame needs a start frame too — add the first photo.")
+    if last_image_url and int(seconds) > END_FRAME_MAX_SECONDS:
+        raise OmniError("With an end frame Gemini Omni makes at most %ds; %ss was asked."
+                        % (END_FRAME_MAX_SECONDS, seconds))
     if len(refs) > MAX_REFERENCE_IMAGES:
         raise OmniError("Gemini Omni takes at most %d reference images; %d were sent."
                         % (MAX_REFERENCE_IMAGES, len(refs)))
@@ -304,6 +315,8 @@ def build_payload(prompt, seconds, resolution, aspect, image_url=None,
             "resolution": resolution, "duration": int(seconds)}
     if image_url:
         body["image_url"] = image_url
+        if last_image_url:
+            body["end_image_url"] = last_image_url
         return ENDPOINTS["image"], body
     if refs or videos:
         if refs:
@@ -328,7 +341,8 @@ def _events():
 
 def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9", audio=True,
                     container="mp4", image_url=None, reference_images=None,
-                    model=DEFAULT_MODEL, reference_videos=None, no_text=False):
+                    model=DEFAULT_MODEL, reference_videos=None, no_text=False,
+                    last_image_url=None):
     """`reference_videos` is [{"filename", "seconds"}] — our own refvideos/ files."""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -343,6 +357,11 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9", audio=T
                 "Trim it first." % (MAX_REFERENCE_VIDEO_SECONDS, float(v["seconds"])))}
             return
 
+    if last_image_url and not image_url:
+        yield {"type": "done", "error": "An end frame needs a start frame too — add the first photo."}
+        return
+    if last_image_url:
+        seconds = min(int(float(seconds or 8)), END_FRAME_MAX_SECONDS)
     s = normalise(model, resolution, aspect, container, seconds)
     spec, seconds, resolution, aspect, container = (
         s["spec"], s["seconds"], s["resolution"], s["aspect"], s["container"])
@@ -370,6 +389,7 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9", audio=T
         if image_url or reference_images or reference_videos:
             yield {"type": "status", "text": "⬆️ Uploading the references to fal…"}
         first = _to_fal(image_url, "first_frame") if image_url else None
+        last = _to_fal(last_image_url, "last_frame") if last_image_url else None
         refs = [_to_fal(u, "ref_%d" % (i + 1)) for i, u in enumerate(reference_images)]
         vids = []
         for v in reference_videos:
@@ -380,8 +400,9 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9", audio=T
             vids.append(_upload_video(path))
 
         endpoint, body = build_payload(prompt, seconds, resolution, aspect, first, refs, vids,
-                                       no_text=no_text)
+                                       no_text=no_text, last_image_url=last)
         yield {"type": "status", "text": (
+            "🎬→🏁 Animating from your start frame to your end frame…" if first and last else
             "🖼️ Animating your starting frame…" if first else
             "🖼️ Generating with %d photo%s and %d video%s as references…"
             % (len(refs), "" if len(refs) == 1 else "s", len(vids), "" if len(vids) == 1 else "s")
@@ -405,7 +426,8 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9", audio=T
                "cost": cost, "estimated_cost": cost, "tokens": 0,
                "seconds": seconds, "resolution": resolution, "aspect": aspect,
                "audio": True, "container": container, "model": s["model"],
-               "model_label": spec["label"], "no_text": bool(no_text)}
+               "model_label": spec["label"], "no_text": bool(no_text),
+               "end_frame": bool(last)}
     except (fal_client.FalError, OmniError, clip_studio.ClipError) as e:
         yield from drain()
         yield {"type": "done", "error": str(e)}

@@ -1387,6 +1387,11 @@
             <div style="font-size:13px;font-weight:600">🎬 Starting frame</div>
             <div style="color:#666;font-size:11px;margin-top:2px">One photo. The clip literally begins on it and takes its shape.</div>
           </div>
+          <div id="om-mode-last" onclick="omSetRefMode('first_last')"
+               style="cursor:pointer;flex:1;min-width:230px;padding:9px 12px;border-radius:9px;border:2px solid #2a2a2a;background:#141414">
+            <div style="font-size:13px;font-weight:600">🎬→🏁 Start + end frame</div>
+            <div style="color:#666;font-size:11px;margin-top:2px">Two photos. The clip begins on the 1st and ends exactly on the 2nd. Max 10s.</div>
+          </div>
           <div id="om-mode-ref" onclick="omSetRefMode('reference')"
                style="cursor:pointer;flex:1;min-width:230px;padding:9px 12px;border-radius:9px;border:2px solid #2a2a2a;background:#141414">
             <div style="font-size:13px;font-weight:600">🖼️ References <span style="color:#666;font-weight:400">@Image1… @Video1…</span></div>
@@ -7692,7 +7697,9 @@ function omPickModel(key) {
 }
 
 function omDrawDuration() {
-  const d = omSpec().duration;
+  const base = omSpec().duration;
+  const cap = (omRefMode === 'first_last') ? ((omOpts && omOpts.end_frame_max_seconds) || 10) : base.max;
+  const d = { min: base.min, max: Math.min(base.max, cap) };
   const sl = document.getElementById('om-seconds');
   sl.min = d.min; sl.max = d.max;
   if (omSeconds < d.min) omSeconds = d.min;
@@ -7749,7 +7756,7 @@ function omPickAspect(key) {
   // With a first frame set, the API takes the output shape from that frame and
   // rejects the ratio parameter outright, so re-cropping is the only way this
   // choice takes effect. References are never cropped, so they are left alone.
-  if (omRefMode === 'first_frame') omRefs.forEach(omPrepareRef);
+  if (omIsFrameMode()) omRefs.forEach(omPrepareRef);
   else omDrawRefStatus();
 }
 
@@ -7835,8 +7842,16 @@ async function omInit() {
 //                 every reference is read regardless — it says what the photo
 //                 is FOR, which is what the tally below is about.
 
+// first_last — two photos, start and end (fal image-to-video image_url +
+//              end_image_url, at most 10s); both are cropped to the same ratio.
+function omIsFrameMode() { return omRefMode === 'first_frame' || omRefMode === 'first_last'; }
+
 function omFirstFrameUrl() {
-  return (omRefMode === 'first_frame' && omRefs.length && omRefs[0].url) ? omRefs[0].url : null;
+  return (omIsFrameMode() && omRefs.length && omRefs[0].url) ? omRefs[0].url : null;
+}
+
+function omLastFrameUrl() {
+  return (omRefMode === 'first_last' && omRefs.length > 1 && omRefs[1].url) ? omRefs[1].url : null;
 }
 
 function omReferenceUrls() {
@@ -7905,6 +7920,16 @@ function omRemoveVideo(i) {
 function omSetRefMode(mode, quiet) {
   if (mode === omRefMode) return;
   // Going back to a single starting frame cannot carry a pile of photos with it.
+  if (mode === 'first_last' && omRefVideos.length) {
+    if (!confirm('Start + end frames cannot be combined with reference videos. Remove the '
+                 + omRefVideos.length + ' video' + (omRefVideos.length === 1 ? '' : 's') + '?')) return;
+    omRefVideos = [];
+  }
+  if (mode === 'first_last' && omRefs.length > 2) {
+    if (!confirm('Start + end is two photos. Keep the first two and drop the other '
+                 + (omRefs.length - 2) + '?')) return;
+    omRefs = omRefs.slice(0, 2);
+  }
   if (mode === 'first_frame' && omRefVideos.length) {
     if (!confirm('A starting frame cannot be combined with reference videos. Remove the '
                  + omRefVideos.length + ' video' + (omRefVideos.length === 1 ? '' : 's') + '?')) return;
@@ -7917,6 +7942,7 @@ function omSetRefMode(mode, quiet) {
   }
   omRefMode = mode;
   omDrawRefMode();
+  omDrawDuration();      // start + end caps the clip at 10s
   // The bytes differ between modes — a first frame is cropped, a reference is
   // not — so anything already uploaded has to be prepared again.
   omRefs.forEach(r => { r.url = null; });
@@ -7927,7 +7953,7 @@ function omSetRefMode(mode, quiet) {
 }
 
 function omDrawRefMode() {
-  [['om-mode-first', 'first_frame'], ['om-mode-ref', 'reference']].forEach(([id, key]) => {
+  [['om-mode-first', 'first_frame'], ['om-mode-last', 'first_last'], ['om-mode-ref', 'reference']].forEach(([id, key]) => {
     const el = document.getElementById(id);
     const on = omRefMode === key;
     el.style.borderColor = on ? '#6366f1' : '#2a2a2a';
@@ -7935,11 +7961,16 @@ function omDrawRefMode() {
     el.querySelector('div').style.color = on ? '#fff' : '#999';
   });
   document.getElementById('om-add-btn').textContent =
-    omRefMode === 'reference' ? '📷 Add photos' : '📷 Upload photo';
-  document.getElementById('om-file').multiple = (omRefMode === 'reference');
+    omRefMode === 'reference' ? '📷 Add photos'
+    : omRefMode === 'first_last' ? '📷 Add start / end photo' : '📷 Upload photo';
+  document.getElementById('om-file').multiple = (omRefMode !== 'first_frame');
 }
 
 function omAddRef(source) {
+  if (omRefMode === 'first_last' && omRefs.length >= 2) {
+    alert('Start + end already has both photos. Remove one (✕) to replace it.');
+    return;
+  }
   // A second photo only makes sense as a reference, so switch rather than refuse.
   if (omRefMode === 'first_frame' && omRefs.length >= 1) {
     omRefMode = 'reference';
@@ -8009,7 +8040,8 @@ async function omPrepareRef(entry) {
 function omDrawRefs() {
   const wrap = document.getElementById('om-ref-thumbs');
   wrap.innerHTML = omRefs.map((r, i) => {
-    const tag = omRefMode === 'reference' ? '@Image' + (i + 1) : 'First frame';
+    const tag = omRefMode === 'reference' ? '@Image' + (i + 1)
+      : omRefMode === 'first_last' ? (i === 0 ? '🎬 Start frame' : '🏁 End frame') : 'First frame';
     const inner = r.error
       ? `<div style="height:64px;width:64px;border-radius:7px;background:#2a1414;border:1px solid #7f1d1d;display:flex;align-items:center;justify-content:center;color:#f87171;font-size:18px" title="${r.error.replace(/"/g, '&quot;')}">!</div>`
       : r.url
@@ -8062,6 +8094,12 @@ function omDrawRefStatus() {
   } else if (bad) {
     s.textContent = '❌ ' + ((omRefs.find(r => r.error) || omRefVideos.find(v => v.error)) || {}).error;
     s.style.color = '#f87171';
+  } else if (omRefMode === 'first_last' && omRefs.length < 2) {
+    s.textContent = '🎬 Start frame ready — now add the 🏁 end frame (2nd photo)';
+    s.style.color = '#fbbf24';
+  } else if (omRefMode === 'first_last') {
+    s.textContent = 'Start + end frames ready — both cropped to ' + omAspect + '; the clip begins on the 1st and ends on the 2nd (max 10s)';
+    s.style.color = '#4ade80';
   } else if (omRefMode === 'first_frame') {
     s.textContent = 'Starting frame ready — cropped to ' + omAspect + ', and the clip takes that shape';
     s.style.color = '#4ade80';
@@ -8225,7 +8263,7 @@ async function omAddPortraitPhotos(input) {
 function omUsePortrait(id) {
   const p = omPortraits.find(x => x.id === id);
   const st = document.getElementById('om-portrait-status');
-  if (p && omRefMode === 'first_frame' && !omRefs.length && p.aspect !== omAspect) {
+  if (p && omIsFrameMode() && !omRefs.length && p.aspect !== omAspect) {
     // Not cropped (that would break the trust), so the clip takes the photo's shape.
     st.style.color = '#fbbf24';
     st.textContent = '⚠️ As a starting frame the clip will be ' + p.aspect
@@ -8445,6 +8483,7 @@ async function omRefinePrompt() {
         seconds: omSeconds,
         aspect: omAspect,
         has_image: !!omFirstFrameUrl(),
+        end_frame: !!omLastFrameUrl(),
         references: omReferenceUrls().length,
         reference_images: omReferenceUrls(),
         videos: omReferenceVideos().length,
@@ -8514,6 +8553,7 @@ async function omWritePrompt() {
         seconds: omSeconds,
         aspect: omAspect,
         has_image: !!omFirstFrameUrl(),
+        end_frame: !!omLastFrameUrl(),
         references: omReferenceUrls().length,
         reference_images: omReferenceUrls(),
         videos: omReferenceVideos().length
@@ -8844,6 +8884,9 @@ async function omGenerate() {
   if (omRefMode === 'reference' && omRefVideos.some(v => !v.filename && !v.error)) {
     alert('A reference video is still converting — wait a moment.'); return;
   }
+  if (omRefMode === 'first_last' && !(omFirstFrameUrl() && omLastFrameUrl())) {
+    alert('Start + end needs both photos ready — add the 🏁 end frame (2nd photo), or pick 🎬 Starting frame.'); return;
+  }
 
   const btn = document.getElementById('om-generate-btn');
   // Locked only while the request is in flight, so a double click cannot send it twice.
@@ -8865,6 +8908,7 @@ async function omGenerate() {
         no_text: document.getElementById('om-no-text').checked,
         container: omFormat,
         image_url: omFirstFrameUrl(),
+        last_image_url: omLastFrameUrl(),
         reference_images: omReferenceUrls(),
         reference_videos: omReferenceVideos(),
         origin: location.origin

@@ -2122,6 +2122,7 @@ def _omni_writer_job(stream_fn, d, *lead):
         references=int(d.get("references") or len(refs)),
         references_shown=shown,
         videos=int(d.get("videos") or 0),
+        end_frame=bool(d.get("end_frame")),
     ))
     return jsonify({"job_id": job_id})
 
@@ -2151,7 +2152,8 @@ def _omni_save(event, prompt, extra=None):
     try:
         kb.save_studio_clip(prompt, _json_os.dumps(dict(
             {k: event.get(k) for k in ("model", "model_label", "seconds", "resolution",
-                                       "aspect", "audio", "container", "cost", "no_text")},
+                                       "aspect", "audio", "container", "cost", "no_text",
+                                       "end_frame")},
             provider="omni", **(extra or {}))), event["filename"])
     except Exception:
         pass          # a history row is not worth losing the clip over
@@ -2175,6 +2177,7 @@ def omni_generate_start():
         "reference_images": d.get("reference_images") or [],
         "reference_videos": d.get("reference_videos") or [],
         "no_text": bool(d.get("no_text")),
+        "last_image_url": d.get("last_image_url") or None,
     }
     job_id = str(_uuid_og.uuid4())
 
