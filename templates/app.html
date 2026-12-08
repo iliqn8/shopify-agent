@@ -882,19 +882,19 @@
       <!-- Product reference -->
       <div>
         <label style="color:#aaa;font-size:12px;display:block;margin-bottom:6px">
-          PRODUCT REFERENCE <span style="color:#555">— optional; upload a photo or paste an image URL</span>
+          PRODUCT REFERENCE <span style="color:#555">— optional; 1 photo = first frame · 2+ photos = references @Image1, @Image2… (Seedance 2.5 / Kling 3.0 o3)</span>
         </label>
-        <input type="file" id="clip-file" accept="image/*" style="display:none" onchange="clipHandleFile(this)">
+        <input type="file" id="clip-file" accept="image/*" multiple style="display:none" onchange="clipHandleFile(this)">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-          <button class="btn-sm" onclick="document.getElementById('clip-file').click()">📷 Upload photo</button>
+          <button class="btn-sm" onclick="document.getElementById('clip-file').click()">📷 Add photos</button>
           <input id="clip-url" type="text" placeholder="https://…/product.jpg"
             style="flex:1;min-width:220px;background:#111;border:1px solid #2a2a2a;border-radius:8px;color:#ddd;padding:7px 10px;font-size:12px">
-          <button class="btn-sm" onclick="clipUseUrl()">Use URL</button>
+          <button class="btn-sm" onclick="clipUseUrl()">Add URL</button>
         </div>
         <div style="display:flex;align-items:center;gap:12px">
-          <div id="clip-ref-thumb" style="display:none"></div>
+          <div id="clip-ref-thumb" style="display:none;flex-wrap:wrap;gap:6px"></div>
           <span id="clip-ref-status" style="color:#555;font-size:12px">No reference — the clip will be generated from the prompt alone</span>
-          <button class="btn-sm" id="clip-ref-clear" onclick="clipClearRef()" style="display:none">✕ Remove</button>
+          <button class="btn-sm" id="clip-ref-clear" onclick="clipClearRef()" style="display:none">✕ Remove all</button>
         </div>
       </div>
 
@@ -4709,10 +4709,12 @@ let clipResolution = '720p';
 let clipFormat = 'mp4';
 let clipSeconds = 8;
 let clipAudioWanted = true;   // the preference, separate from what a model allows
-let clipRefUrl = null;
-// Kept so the reference can be re-cropped when the aspect ratio changes —
-// the shape of the starting frame IS the shape of the output on this model.
-let clipRefSource = null;   // {kind:'file', file} | {kind:'url', url}
+let clipRefUrl = null;       // set only when exactly ONE photo: the first frame
+// Each photo keeps its source so it can be re-prepared: one photo is cropped to
+// the ratio (it IS the first frame); two or more go uncropped as @Image refs.
+// key says how its current url was prepared ('frame:9:16' or 'ref').
+let clipRefs = [];           // [{source:{kind:'file',file}|{kind:'url',url}, url, key, busy}]
+function clipRefUrls() { return clipRefs.length > 1 ? clipRefs.map(r => r.url) : []; }
 
 // A little scene drawn at the real proportions, so the shape is something you
 // look at rather than a ratio you have to picture.
@@ -4769,7 +4771,7 @@ function clipDrawModels() {
           <div style="color:${on ? '#fff' : '#ccc'};font-size:14px;font-weight:600">
             ${m.label}${m.recommended ? ' <span style="color:#4ade80;font-size:10px;font-weight:500">★ recommended</span>' : ''}
           </div>
-          <div style="color:#666;font-size:11px;margin-top:2px">${m.tagline}</div>
+          <div style="color:#666;font-size:11px;margin-top:2px">${m.tagline}${m.max_refs > 1 ? ' · <span style="color:#8ab4f8">up to ' + m.max_refs + ' reference photos</span>' : ''}</div>
         </div>
         <div style="color:#888;font-size:11px;text-align:right;white-space:nowrap">${price}</div>
       </div>`;
@@ -4883,7 +4885,7 @@ function clipPickAspect(key) {
   clipUpdateCost();
   // The reference has to be re-cropped: on some image-to-video endpoints the
   // output shape comes from the starting frame, not from any parameter we send.
-  if (clipRefSource) clipUploadRef();
+  if (clipRefs.length) clipSyncRefs();
 }
 
 function clipPickResolution(key) { clipResolution = key; clipDrawResolutions(); clipUpdateCost(); }
@@ -4911,13 +4913,25 @@ function clipUpdateCost() {
     [m.label, clipSeconds + 's', (clipResolution ? clipResolution + ' ' : '') + clipAspect,
      clipFormat.toUpperCase(), audio ? 'with audio' : 'silent'].join(' · ');
 
-  // A model with no text-to-video endpoint cannot run without a reference.
+  // A model with no text-to-video endpoint cannot run without a reference,
+  // and several photos need a model with a reference-to-video endpoint.
   const btn = document.getElementById('clip-generate-btn');
-  const blocked = !m.text_to_video && !clipRefUrl;
-  btn.disabled = blocked;
-  btn.title = blocked
-    ? m.label + ' can only animate an image — add a product photo or an image URL.'
-    : '';
+  let why = '';
+  if (!m.text_to_video && !clipRefs.length)
+    why = m.label + ' can only animate an image — add a product photo or an image URL.';
+  else if (clipRefs.length > 1 && m.max_refs < 2)
+    why = m.label + ' takes only one photo. Pick Seedance 2.5 or Kling 3.0 (o3), or keep one photo.';
+  else if (clipRefs.length > m.max_refs)
+    why = m.label + ' takes at most ' + m.max_refs + ' reference photos.';
+  btn.disabled = !!why;
+  btn.title = why;
+  const warn = document.getElementById('clip-ref-status');
+  if (why && clipRefs.length > 1) { warn.textContent = '⚠️ ' + why; warn.style.color = '#fbbf24'; }
+  else if (warn.textContent.startsWith('⚠️')) {
+    warn.textContent = clipRefs.length + ' reference photos — sent as @Image1…@Image' + clipRefs.length +
+      ' (not first frames, kept uncropped). Write the prompt after adding them, so it names each one.';
+    warn.style.color = '#4ade80';
+  }
 }
 
 async function clipInit() {
@@ -4955,54 +4969,95 @@ async function clipInit() {
 // ── Reference image ──
 
 function clipHandleFile(input) {
-  const f = input.files[0];
-  if (!f) return;
-  clipRefSource = { kind: 'file', file: f };
-  clipUploadRef();
+  const files = Array.from(input.files || []);
+  input.value = '';
+  if (!files.length) return;
+  files.forEach(f => clipRefs.push({ source: { kind: 'file', file: f }, url: null, key: null }));
+  clipSyncRefs();
 }
 
 function clipUseUrl() {
-  const url = document.getElementById('clip-url').value.trim();
+  const box = document.getElementById('clip-url');
+  const url = box.value.trim();
   if (!url) { alert('Paste an image URL first.'); return; }
-  clipRefSource = { kind: 'url', url };
-  clipUploadRef();
+  box.value = '';
+  clipRefs.push({ source: { kind: 'url', url }, url: null, key: null });
+  clipSyncRefs();
 }
 
-async function clipUploadRef() {
+function clipRemoveRef(i) {
+  clipRefs.splice(i, 1);
+  if (!clipRefs.length) { clipClearRef(); return; }
+  clipSyncRefs();
+}
+
+// Bring every photo in line with how it will be used now: one photo is the
+// first frame (cropped to the ratio), several are uncropped references.
+async function clipSyncRefs() {
+  const want = clipRefs.length === 1 ? 'frame:' + clipAspect : 'ref';
+  const todo = clipRefs.filter(r => r.key !== want);
+  clipDrawRefs(todo.length ? 'Preparing ' + todo.length + ' photo(s)…' : null);
+  await Promise.all(todo.map(async r => {
+    r.busy = true; r.url = null;
+    const fd = new FormData();
+    fd.append('aspect', clipAspect);
+    if (want === 'ref') fd.append('mode', 'ref');
+    if (r.source.kind === 'file') fd.append('file', r.source.file);
+    else fd.append('url', r.source.url);
+    try {
+      const resp = await fetch('/api/clip-reference', { method: 'POST', body: fd });
+      const d = await vidJson(resp);
+      if (d.error) throw new Error(d.error);
+      if (clipRefs.includes(r)) { r.url = d.url; r.key = want; }
+    } catch (e) {
+      r.error = e.message;
+    }
+    r.busy = false;
+  }));
+  // Drop photos that failed, and say why.
+  const failed = clipRefs.filter(r => r.error);
+  clipRefs = clipRefs.filter(r => !r.error);
+  if (failed.length && clipRefs.length) { clipSyncRefs(); }
+  clipDrawRefs(failed.length ? '❌ ' + failed.map(r => r.error).join(' · ') : null);
+}
+
+function clipDrawRefs(msg) {
+  clipRefUrl = clipRefs.length === 1 ? clipRefs[0].url : null;
+  const thumb = document.getElementById('clip-ref-thumb');
   const status = document.getElementById('clip-ref-status');
-  status.textContent = 'Cropping to ' + clipAspect + ' and uploading…';
-  status.style.color = '#8ab4f8';
-  const fd = new FormData();
-  fd.append('aspect', clipAspect);
-  if (clipRefSource.kind === 'file') fd.append('file', clipRefSource.file);
-  else fd.append('url', clipRefSource.url);
-  try {
-    const r = await fetch('/api/clip-reference', { method: 'POST', body: fd });
-    const d = await vidJson(r);
-    if (d.error) throw new Error(d.error);
-    clipRefUrl = d.url;
-    document.getElementById('clip-ref-thumb').style.display = 'block';
-    document.getElementById('clip-ref-thumb').innerHTML =
-      `<img src="${d.url}" style="height:56px;border-radius:6px;display:block">`;
-    status.textContent = 'Reference ready — cropped to ' + clipAspect;
+  const multi = clipRefs.length > 1;
+  thumb.style.display = clipRefs.length ? 'flex' : 'none';
+  thumb.innerHTML = clipRefs.map((r, i) => `
+    <div style="position:relative;text-align:center">
+      ${r.url ? `<img src="${r.url}" style="height:56px;border-radius:6px;display:block">`
+              : `<div style="height:56px;width:42px;border-radius:6px;background:#222;color:#666;font-size:10px;display:flex;align-items:center;justify-content:center">…</div>`}
+      <div style="color:#888;font-size:10px">${multi ? '@Image' + (i + 1) : 'first frame'}</div>
+      <span onclick="clipRemoveRef(${i})" title="Remove"
+        style="position:absolute;top:-6px;right:-6px;background:#333;color:#ddd;border-radius:50%;width:16px;height:16px;font-size:10px;line-height:16px;cursor:pointer">✕</span>
+    </div>`).join('');
+  document.getElementById('clip-ref-clear').style.display = clipRefs.length ? 'inline-block' : 'none';
+  if (msg) {
+    status.textContent = msg;
+    status.style.color = msg.startsWith('❌') ? '#f87171' : '#8ab4f8';
+  } else if (!clipRefs.length) {
+    status.textContent = 'No reference — the clip will be generated from the prompt alone';
+    status.style.color = '#555';
+  } else if (multi) {
+    status.textContent = clipRefs.length + ' reference photos — sent as @Image1…@Image' + clipRefs.length +
+      ' (not first frames, kept uncropped). Write the prompt after adding them, so it names each one.';
     status.style.color = '#4ade80';
-    document.getElementById('clip-ref-clear').style.display = 'inline-block';
-  } catch (e) {
-    clipRefUrl = null;
-    status.textContent = '❌ ' + e.message;
-    status.style.color = '#f87171';
+  } else {
+    status.textContent = 'First frame ready — cropped to ' + clipAspect;
+    status.style.color = '#4ade80';
   }
+  clipUpdateCost();
 }
 
 function clipClearRef() {
-  clipRefUrl = null; clipRefSource = null;
+  clipRefs = [];
   document.getElementById('clip-file').value = '';
   document.getElementById('clip-url').value = '';
-  document.getElementById('clip-ref-thumb').style.display = 'none';
-  document.getElementById('clip-ref-clear').style.display = 'none';
-  const s = document.getElementById('clip-ref-status');
-  s.textContent = 'No reference — the clip will be generated from the prompt alone';
-  s.style.color = '#555';
+  clipDrawRefs(null);
 }
 
 // ── Idea → prompt ──
@@ -5208,6 +5263,7 @@ async function clipRefinePrompt() {
         seconds: clipSeconds,
         aspect: clipAspect,
         has_image: !!clipRefUrl,
+        ref_urls: clipRefUrls(),
         angle: document.getElementById('clip-angle').value.trim(),
         photos: clipIdeaPhotos.map(p => ({ b64: p.b64, media_type: p.media_type }))
       })
@@ -5276,7 +5332,8 @@ async function clipWritePrompt() {
         model: clipModel,
         seconds: clipSeconds,
         aspect: clipAspect,
-        has_image: !!clipRefUrl
+        has_image: !!clipRefUrl,
+        ref_urls: clipRefUrls()
       })
     });
     const d = await vidJson(r);
@@ -5380,6 +5437,7 @@ const clipDeleteSavedIdea = () => clipDeleteSavedOf('idea');
 async function clipGenerate() {
   const prompt = document.getElementById('clip-prompt').value.trim();
   if (!prompt) { alert('Write a prompt first.'); return; }
+  if (clipRefs.some(r => !r.url)) { alert('The photos are still uploading — wait a second.'); return; }
 
   const btn = document.getElementById('clip-generate-btn');
   const log = document.getElementById('clip-log');
@@ -5400,7 +5458,8 @@ async function clipGenerate() {
         aspect: clipAspect,
         audio: document.getElementById('clip-audio').checked,
         container: clipFormat,
-        image_url: clipRefUrl
+        image_url: clipRefUrl,
+        ref_urls: clipRefUrls()
       })
     });
     const d = await vidJson(r);

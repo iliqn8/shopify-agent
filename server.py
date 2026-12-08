@@ -1290,6 +1290,10 @@ def clip_reference():
             if not url:
                 return jsonify({"error": "Upload an image or paste an image URL."}), 400
             raw = clip_studio.fetch_reference(url)
+        # mode=ref: one of several @Image references, kept uncropped.
+        mode = request.form.get("mode") or (request.get_json(silent=True) or {}).get("mode")
+        if mode == "ref":
+            return jsonify({"url": clip_studio.prepare_free_reference(raw)})
         return jsonify({"url": clip_studio.prepare_reference(raw, aspect)})
     except clip_studio.ClipError as e:
         return jsonify({"error": str(e)}), 400
@@ -1326,7 +1330,7 @@ def clip_write_prompt():
     d = request.json or {}
     idea = (d.get("idea") or "").strip()
     photos = d.get("photos") or []
-    if not idea and not photos:
+    if not idea and not photos and len(d.get("ref_urls") or []) < 2:
         return jsonify({"error": "Describe your idea, or attach a photo."}), 400
 
     job_id = str(_uuid_w.uuid4())
@@ -1338,6 +1342,7 @@ def clip_write_prompt():
         has_image=bool(d.get("has_image")),
         photos=photos,
         angle=d.get("angle") or "",
+        ref_urls=d.get("ref_urls") or [],
     ))
     return jsonify({"job_id": job_id})
 
@@ -1381,6 +1386,7 @@ def clip_refine_prompt():
         has_image=bool(d.get("has_image")),
         photos=d.get("photos") or [],
         angle=d.get("angle") or "",
+        ref_urls=d.get("ref_urls") or [],
     ))
     return jsonify({"job_id": job_id})
 
@@ -1404,6 +1410,7 @@ def clip_generate_start():
         "audio": bool(d.get("audio", True)),
         "container": d.get("container") or "mp4",
         "image_url": d.get("image_url") or None,
+        "ref_urls": [u for u in (d.get("ref_urls") or []) if u],
     }
 
     job_id = str(_uuid_c.uuid4())

@@ -55,6 +55,10 @@ MAX_SECONDS = 30
 #                 and not per model. The reference is cropped either way.
 #   audio         supported=False hides the control; free=False means the rate
 #                 doubles with audio on, which is real money on Kling.
+#   r2v/max_refs  reference-to-video: several photos as @Image1, @Image2…
+#                 instead of one starting frame. Only Seedance 2.5 and Kling
+#                 o3 have it on fal (v3, 2.6, 2.5 404). fal prices it the same
+#                 as image-to-video for images. Kling o3 caps at 7.
 #   pricing       "tokens" bills by pixel count (see USD_PER_1K_TOKENS);
 #                 "flat" is a published per-second rate.
 CLIP_MODELS = {
@@ -63,6 +67,8 @@ CLIP_MODELS = {
         "tagline": "Any length 4–30s · 480p/720p/1080p · free audio · sharpest",
         "i2v": "bytedance/seedance-2.5/image-to-video",
         "t2v": "bytedance/seedance-2.5/text-to-video",
+        "r2v": "bytedance/seedance-2.5/reference-to-video",
+        "max_refs": 30,
         "image_field": "image_url",
         "duration": {"mode": "range", "min": 4, "max": 30},
         "resolutions": ["480p", "720p", "1080p"],
@@ -78,6 +84,8 @@ CLIP_MODELS = {
         "tagline": "3–15s · newest · audio at a quarter over silent · no negative prompt",
         "i2v": "fal-ai/kling-video/o3/pro/image-to-video",
         "t2v": "fal-ai/kling-video/o3/pro/text-to-video",
+        "r2v": "fal-ai/kling-video/o3/pro/reference-to-video",
+        "max_refs": 7,
         # o3 takes `image_url`, where v3 below takes `start_image_url`. Two
         # endpoints of the same generation, named differently — this is exactly
         # the field 2.6 renamed, and getting it wrong downgrades the call to
@@ -112,6 +120,8 @@ CLIP_MODELS = {
         "tagline": "3–15s · cheapest of the 3.0s · fal calls it ~3x faster than pro",
         "i2v": "fal-ai/kling-video/o3/standard/image-to-video",
         "t2v": "fal-ai/kling-video/o3/standard/text-to-video",
+        "r2v": "fal-ai/kling-video/o3/standard/reference-to-video",
+        "max_refs": 7,
         "image_field": "image_url",
         "duration": {"mode": "range", "min": 3, "max": 15},
         "resolutions": None,
@@ -310,7 +320,8 @@ def estimate_cost(seconds, resolution="720p", aspect="16:9",
 
 
 def normalise(model=DEFAULT_MODEL, resolution=None, aspect="16:9",
-              audio=True, container="mp4", seconds=MIN_SECONDS, has_image=False):
+              audio=True, container="mp4", seconds=MIN_SECONDS, has_image=False,
+              n_refs=0):
     """Settle every setting against what the chosen model actually supports.
 
     One place, used by both the estimate and the generation, so the price quoted
@@ -326,7 +337,14 @@ def normalise(model=DEFAULT_MODEL, resolution=None, aspect="16:9",
         resolution = None
 
     audio = bool(audio) and spec["audio"]["supported"]
-    if not has_image and not spec["t2v"]:
+    if n_refs > 1:
+        if not spec.get("r2v"):
+            raise ClipError(
+                f"{spec['label']} takes only one photo. For several reference photos pick "
+                "Seedance 2.5 or Kling 3.0 (o3), or keep just one photo.")
+        if n_refs > spec["max_refs"]:
+            raise ClipError(f"{spec['label']} takes at most {spec['max_refs']} reference photos.")
+    if not has_image and not n_refs and not spec["t2v"]:
         # Nothing to animate and no text-to-video endpoint to fall back on.
         raise ClipError(
             f"{spec['label']} can only animate an image. Add a product photo or an "
@@ -374,6 +392,7 @@ def options():
             },
             "audio": spec["audio"],
             "text_to_video": bool(spec["t2v"]),
+            "max_refs": spec.get("max_refs", 1) if spec.get("r2v") else 1,
             "aspect_from_image": spec["aspect_from_image"],
         })
     # Deliberate order, not alphabetical: best first, draft-quality last.
@@ -485,6 +504,49 @@ def prepare_reference(raw, aspect):
     """Crop to the chosen ratio and upload. Returns a fal URL."""
     data, ctype = crop_to_aspect(raw, aspect)
     return fal_client.upload_bytes(data, "clip_reference.jpg", ctype)
+
+
+# A reference (not a first frame) keeps its own shape — cropping a product
+# photo to 9:16 can cut the product off. It only has to fit fal's limits:
+# Kling o3 refuses under 300px or outside 0.4–2.5.
+REF_MIN_RATIO, REF_MAX_RATIO, REF_MAX_EDGE = 0.4, 2.5, 2048
+
+
+def fit_reference(raw):
+    """Bytes ready to be a @Image reference: original framing, within limits."""
+    import cv2
+    import math
+    import numpy as np
+
+    arr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if arr is None:
+        raise ClipError("That image could not be read. Use a JPEG, PNG or WebP.")
+    h, w = arr.shape[:2]
+    if w / h > REF_MAX_RATIO:
+        nw = int(h * REF_MAX_RATIO); x = (w - nw) // 2; arr = arr[:, x:x + nw]
+    elif w / h < REF_MIN_RATIO:
+        nh = int(w / REF_MIN_RATIO); y = (h - nh) // 2; arr = arr[y:y + nh]
+    h, w = arr.shape[:2]
+    short, long_ = min(w, h), max(w, h)
+    if short < FAL_MIN_EDGE:
+        scale = FAL_MIN_EDGE / short
+        if scale > MAX_UPSCALE:
+            raise ClipError("That image is too small to use as a reference. Use a photo "
+                            f"at least {FAL_MIN_EDGE} pixels on its short side.")
+        arr = cv2.resize(arr, (int(math.ceil(w * scale)), int(math.ceil(h * scale))),
+                         interpolation=cv2.INTER_CUBIC)
+    elif long_ > REF_MAX_EDGE:
+        scale = REF_MAX_EDGE / long_
+        arr = cv2.resize(arr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    if not ok:
+        raise ClipError("Could not re-encode that image.")
+    return buf.tobytes()
+
+
+def prepare_free_reference(raw):
+    """Upload a photo as a @Image reference, uncropped. Returns a fal URL."""
+    return fal_client.upload_bytes(fit_reference(raw), "clip_ref.jpg", "image/jpeg")
 
 
 # ── Images for the prompt writer ───────────────────────────────────────────
@@ -806,8 +868,37 @@ _ANGLE_GUIDANCE = (
 )
 
 
+def _reference_rules(count):
+    """Writer rules for several @Image references (shown to Claude above)."""
+    if count < 2:
+        return ""
+    names = ", ".join("@Image%d" % i for i in range(1, count + 1))
+    return "\n".join([
+        "",
+        f"THE USER HAS SET {count} REFERENCE IMAGES, ADDRESSED BY NUMBER: {names}.",
+        "- They are the photos labelled REFERENCE @Image1, @Image2… above, in that order.",
+        "- Write each one into the sentence where it belongs — \"the bottle from @Image1 stands on "
+        "the counter\", \"the woman from @Image2 picks it up\", \"in the kitchen from @Image3\" — "
+        "rather than listing them.",
+        "- Name EVERY one at least once, and say what it is taken FOR (this exact product, this "
+        "person, this setting, this style). An unnamed photo still influences the clip in a way "
+        "nobody chose.",
+        "- These are NOT first frames. The clip does not have to open on any of them; the shape "
+        "comes from the aspect setting.",
+    ])
+
+
+def _ref_blocks(ref_urls):
+    blocks = []
+    for i, url in enumerate(ref_urls or [], start=1):
+        blocks.append({"type": "text", "text": f"REFERENCE @Image{i}:"})
+        blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
 def _writer_brief(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
-                  has_image=False, n_photos=0, angle="", spec=None, extra=""):
+                  has_image=False, n_photos=0, angle="", spec=None, extra="",
+                  n_refs=0):
     """The user turn's text.
 
     `spec` and `extra` exist so another provider's studio can borrow this
@@ -848,7 +939,9 @@ def _writer_brief(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
         "asked for and say so in one line in your note, so they can change the setting to match. "
         "Do not quietly cut their brief down to fit a slider they may simply not have moved yet.",
     ]
-    if has_image:
+    if n_refs > 1:
+        lines += [_reference_rules(n_refs)]
+    elif has_image:
         lines += [
             "",
             "SEPARATELY, THEY HAVE SET A PRODUCT REFERENCE THAT BECOMES THE CLIP'S FIRST FRAME. "
@@ -1070,7 +1163,7 @@ def generate_angles_stream(url="", photos=None, note=""):
 
 def refine_prompt_stream(current, instructions, model=DEFAULT_MODEL, seconds=8,
                          aspect="16:9", has_image=False, photos=None, angle="",
-                         spec=None, extra=""):
+                         spec=None, extra="", ref_urls=None):
     """Apply a requested change to an existing prompt, keeping the rest intact."""
     current = (current or "").strip()
     instructions = (instructions or "").strip()
@@ -1087,7 +1180,8 @@ def refine_prompt_stream(current, instructions, model=DEFAULT_MODEL, seconds=8,
 
         spec = spec or model_spec(model)
         aspects = spec.get("aspects") or ASPECTS
-        content = _photo_blocks(photos, "PHOTO FROM THE USER")
+        ref_urls = [u for u in (ref_urls or []) if u] if len(ref_urls or []) > 1 else []
+        content = _photo_blocks(photos, "PHOTO FROM THE USER") + _ref_blocks(ref_urls)
         brief = []
         if photos:
             brief += ["The photo(s) above are the user's, for reference.", ""]
@@ -1106,7 +1200,9 @@ def refine_prompt_stream(current, instructions, model=DEFAULT_MODEL, seconds=8,
         if (angle or "").strip():
             brief += ["", "THE MARKETING ANGLE IT SHOULD STILL SERVE:", angle.strip(),
                       "", _ANGLE_GUIDANCE]
-        if has_image:
+        if ref_urls:
+            brief += [_reference_rules(len(ref_urls))]
+        elif has_image:
             brief += ["", "A product reference still supplies the first frame, so keep referring "
                           "to the product generically rather than describing its appearance."]
         if (extra or "").strip():
@@ -1138,21 +1234,23 @@ def refine_prompt_stream(current, instructions, model=DEFAULT_MODEL, seconds=8,
 
 
 def _writer_content(idea, model, seconds, aspect, has_image, photos, angle="",
-                    spec=None, extra=""):
+                    spec=None, extra="", ref_urls=None):
     """The user turn: the photos first, then the brief.
 
     Images go before the text they relate to — the model reads the block order,
     and a brief that says "the photos above" has to actually follow them.
     """
-    content = _photo_blocks(photos, "PHOTO FROM THE USER")
+    ref_urls = [u for u in (ref_urls or []) if u] if len(ref_urls or []) > 1 else []
+    content = _photo_blocks(photos, "PHOTO FROM THE USER") + _ref_blocks(ref_urls)
     content.append({"type": "text", "text": _writer_brief(
         idea, model, seconds, aspect, has_image, n_photos=len(photos), angle=angle,
-        spec=spec, extra=extra)})
+        spec=spec, extra=extra, n_refs=len(ref_urls))})
     return content
 
 
 def write_prompt_stream(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
-                        has_image=False, photos=None, angle="", spec=None, extra=""):
+                        has_image=False, photos=None, angle="", spec=None, extra="",
+                        ref_urls=None):
     """Turn a one-line idea into a finished video prompt. Yields status events.
 
     `photos` are shown to Claude so it can write from what the user's product
@@ -1162,7 +1260,7 @@ def write_prompt_stream(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
     """
     idea = (idea or "").strip()
     photos = _clean_photos(photos)
-    if not idea and not photos:
+    if not idea and not photos and len(ref_urls or []) < 2:
         yield {"type": "done", "error": "Describe your idea first, even in one line."}
         return
 
@@ -1173,12 +1271,13 @@ def write_prompt_stream(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
             f"{spec['label']}"
             + (f", reading your {len(photos)} photo(s)" if photos else "")
             + (", on your angle" if (angle or "").strip() else "")
-            + (" (a first frame is set)" if has_image else "") + "…")}
+            + (f", with {len(ref_urls)} reference photos" if len(ref_urls or []) > 1
+               else " (a first frame is set)" if has_image else "") + "…")}
 
         for kind, payload in _drain(_ask_claude(
                 PROMPT_WRITER_SYSTEM,
                 _writer_content(idea, model, seconds, aspect, has_image, photos, angle,
-                                spec=spec, extra=extra),
+                                spec=spec, extra=extra, ref_urls=ref_urls),
                 PROMPT_WRITER_SCHEMA, "a prompt")):
             if kind == "status":
                 yield payload
@@ -1208,7 +1307,8 @@ def write_prompt_stream(idea, model=DEFAULT_MODEL, seconds=8, aspect="16:9",
 NEGATIVE_PROMPT = "blur, distort, low quality, text, watermark, warped hands"
 
 
-def build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url):
+def build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url,
+                  ref_urls=None):
     """The request body for one model. Kept apart so it can be tested unpaid.
 
     Every difference here came from that endpoint's own schema. Sending a field
@@ -1216,8 +1316,14 @@ def build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url):
     here is invisible until the output is wrong.
     """
     payload = {"prompt": prompt}
+    multi = len(ref_urls or []) > 1
 
-    if image_url:
+    if multi:
+        # reference-to-video: the photos are @Image1… and nothing is a first
+        # frame, so the shape has to be asked for explicitly below.
+        payload["image_urls"] = list(ref_urls)
+        image_url = None
+    elif image_url:
         payload[spec["image_field"]] = image_url
 
     # Every endpoint here types duration as a string with an enum of digits —
@@ -1239,7 +1345,7 @@ def build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url):
     if spec["audio"]["supported"]:
         payload["generate_audio"] = bool(audio)
 
-    if spec["negative_prompt"]:
+    if spec["negative_prompt"] and not multi:
         payload["negative_prompt"] = NEGATIVE_PROMPT
 
     return payload
@@ -1247,7 +1353,7 @@ def build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url):
 
 def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9",
                     audio=True, container="mp4", image_url=None,
-                    model=DEFAULT_MODEL):
+                    model=DEFAULT_MODEL, ref_urls=None):
     """Make one clip. Yields {"type": "status"|"done"} events."""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -1256,7 +1362,8 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9",
 
     try:
         s = normalise(model=model, resolution=resolution, aspect=aspect, audio=audio,
-                      container=container, seconds=seconds, has_image=bool(image_url))
+                      container=container, seconds=seconds, has_image=bool(image_url),
+                      n_refs=len(ref_urls or []))
     except ClipError as e:
         yield {"type": "done", "error": str(e)}
         return
@@ -1282,10 +1389,13 @@ def generate_stream(prompt, seconds=8, resolution="720p", aspect="16:9",
             f"🎞️ {spec['label']} · {seconds}s · {shape} · "
             f"{'with audio' if audio else 'silent'} · ≈${cost:.2f}")}
 
-        model_id = spec["i2v"] if image_url else spec["t2v"]
-        payload = build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url)
+        multi = len(ref_urls or []) > 1
+        model_id = spec["r2v"] if multi else spec["i2v"] if image_url else spec["t2v"]
+        payload = build_payload(spec, prompt, seconds, resolution, aspect, audio, image_url,
+                                ref_urls=ref_urls)
         yield {"type": "status", "text": (
-            "🖼️ Animating your reference image…" if image_url
+            f"🖼️ Generating from your {len(ref_urls)} reference photos…" if multi
+            else "🖼️ Animating your reference image…" if image_url
             else "✨ Generating from the prompt alone…")}
 
         out = fal_client.run(model_id, payload, on_status=status, timeout=1800)
